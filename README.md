@@ -1,159 +1,68 @@
+# Simon Says on FPGA with RISC-V Processor
 
-# SHA-256 en FPGA con Verificación de Integridad vía UART
-
-Implementación en Verilog de un acelerador hardware SHA-256, desplegado en dos tarjetas **DE10-Lite (Intel MAX 10)** que se comunican mediante **UART** para verificar la integridad de datos en tiempo real.
-
----
-
-##  Descripción General
-
-Este proyecto implementa el algoritmo de hash criptográfico **SHA-256** directamente en lógica programable (FPGA), sin uso de procesador externo. El sistema está dividido en dos FPGAs:
-
-| FPGA | Rol | Módulo Top |
-|------|-----|-----------|
-| **Transmisor (TX)** | Calcula SHA-256 del dato ingresado por los switches y lo envía por UART | `fpga_tx_top.v` |
-| **Receptor (RX)** | Recibe el dato + hash, recalcula el SHA-256 y verifica la integridad | `fpga_rx_top.v` |
-
-El flujo completo permite comprobar que un dato de 8 bits no fue alterado en la transmisión serial, encendiendo un **LED verde** si la verificación es exitosa o un **LED rojo** si hay error.
+A 100% hardware (VHDL) implementation of the **Simon Says** game for the **PYNQ-Z1 (Zynq XC7Z020)** board, integrating a **single-cycle RISC-V processor** as a score counter and a **16×2 LCD controller (HD44780)** in 4-bit mode.
 
 ---
 
-## Estructura del Proyecto
+## Project Structure
 
 ```
-sha256/
-├── sha256_core.v     # Núcleo SHA-256 (máquina de estados, 67 ciclos)
-├── uart_tx.v         # Transmisor UART 8N1
-├── uart_rx.v         # Receptor UART 8N1
-├── fpga_tx_top.v     # Top-level FPGA Transmisor
-└── fpga_rx_top.v     # Top-level FPGA Receptor
-```
-
----
-
-##  Arquitectura
-
-### Núcleo SHA-256 (`sha256_core.v`)
-
-Implementa el estándar **FIPS 180-4** para mensajes de 32 bits con las siguientes características:
-
-- **Padding automático**: El módulo genera el bloque de 512 bits conforme al estándar SHA-256 (dato de 32 bits + bit `1` + ceros + longitud de 64 bits).
-- **Ventana deslizante de 16 palabras**: Optimiza el uso de registros evitando almacenar las 64 palabras del mensaje schedule completo.
-- **67 ciclos de cómputo**: 1 ciclo `LOAD` + 64 rondas de compresión + 1 ciclo `DONE`.
-- **Máquina de estados de 4 estados**: `IDLE → LOAD → RUN → DONE`.
-
-```
-Entradas:  clk, rst, start, data_in[31:0]
-Salidas:   hash_out[255:0], done
-```
-
-**Funciones SHA-256 implementadas:**
-
-| Función | Descripción |
-|---------|-------------|
-| `SIG0` | Σ₀(a) = ROTR²(a) ⊕ ROTR¹³(a) ⊕ ROTR²²(a) |
-| `SIG1` | Σ₁(e) = ROTR⁶(e) ⊕ ROTR¹¹(e) ⊕ ROTR²⁵(e) |
-| `Ch`   | Choice: (e & f) ⊕ (~e & g) |
-| `Maj`  | Majority: (a & b) ⊕ (a & c) ⊕ (b & c) |
-
----
-
-### Transmisor UART (`uart_tx.v`)
-
-Transmisor **8N1** parametrizable:
-
-- **Parámetros**: `CLK_FREQ` (default 50 MHz) y `BAUD_RATE` (default 115,200 bps).
-- Envía los bits **LSB primero**.
-- Señal `busy` activa durante toda la transmisión.
-- Máquina de estados: `IDLE → START → DATA → STOP`.
-
----
-
-### Receptor UART (`uart_rx.v`)
-
-Receptor **8N1** parametrizable con doble sincronizador para evitar metaestabilidad:
-
-- Detección de flanco de bajada para el bit de inicio.
-- Muestreo en el **centro del bit** (HALF_TICKS).
-- Señal `valid` de un pulso al recibir un byte correcto.
-- Descarta frames con bit de parada inválido.
-
----
-
-### FPGA Transmisor Top (`fpga_tx_top.v`)
-
-Flujo de operación al presionar el botón:
-
-```
-Botón presionado
-    └─► Inicia SHA-256 con dato de los switches (SW[7:0])
-            └─► SHA done: empaqueta frame de 33 bytes [dato | hash[255:0]]
-                    └─► Transmite byte a byte por UART (115,200 bps)
-                            └─► LED_BUSY encendido 0.5 s → IDLE
-```
-
-**Detección de botón**: Sincronizador de 3 etapas + detector de flanco de bajada para evitar rebotes.
-
-**Frame de transmisión (33 bytes):**
-```
-[byte 0]      : Dato original (SW[7:0])
-[bytes 1..32] : SHA-256 hash (256 bits, big-endian)
+simon_says/
+├── README.md
+├── src/
+│   ├── simon_says_top.vhd      # Top-level module (synchronizers, latches, interconnection)
+│   ├── divisor_reloj.vhd       # Clock divider: 125 MHz -> 1 Hz
+│   ├── fsm_simon.vhd           # Game finite state machine (8 states, 16 levels)
+│   ├── lcd_controller.vhd      # HD44780 16×2 controller in 4-bit mode with BCD conversion
+│   └── riscv/
+│       ├── riscv_single_abc.vhd # Single-cycle RISC-V processor (score accumulator)
+│       ├── pc.vhd               # Program Counter
+│       ├── rom.vhd              # Instruction memory (add x4, x4, x31)
+│       ├── control_unit.vhd     # R-type control unit
+│       ├── ram.vhd              # Register File with reset
+│       └── alu.vhd              # 32-bit ALU (addition and multiplication)
+├── constraints/
+│   └── simon_zynq.xdc          # Pin mapping and timing constraints (PYNQ-Z1)
+└── docs/
+    └── presentacion.html       # Interactive project presentation
 ```
 
 ---
 
-### FPGA Receptor Top (`fpga_rx_top.v`)
+## Architecture
 
-Flujo de operación al recibir un frame completo:
-
-```
-Recibe 33 bytes por UART
-    └─► Extrae dato[7:0] y hash_recibido[255:0]
-            └─► Recalcula SHA-256(dato)
-                    └─► Compara hash recalculado vs. hash recibido
-                            ├─► Igual  → LED_OK  = 1 
-                            └─► Distinto → LED_OK = 0 
-```
-
-**Timeout de 40 ms**: Si la recepción se interrumpe, el buffer se reinicia automáticamente para evitar bloqueos.
-
-**Display 7 segmentos (HEX0/HEX1)**: Muestra el contador de bytes recibidos (`rx_count`) en hexadecimal, útil para diagnóstico.
+1. **Clock Divider (`divisor_reloj`)**: Divides the PYNQ-Z1 125 MHz clock down to exactly 1 Hz (`LIMITE = 62,499,999`).
+2. **Game FSM (`fsm_simon`)**: Controls the random sequence of up to 16 colors across 8 states (`IDLE`, `ADD_COLOR`, `SHOW_SEQ`, `BLANK`, `WAIT_INPUT`, `CHECK_INPUT`, `SUCCESS`, `FAIL`).
+3. **RISC-V Processor (`riscv_single_abc`)**: Continuously executes `add x4, x4, x31` (`0x01F20233`). An I/O multiplexer injects the single-cycle `puntos_in` pulse into `x31` whenever the player matches a color, accumulating the score in `x4`.
+4. **LCD Controller (`lcd_controller`)**: Initializes the HD44780 display in 4-bit mode, converts the 8-bit score into 3 BCD/ASCII digits, and continuously refreshes the screen (`Simon Says / Pts: XXX` or `GAME OVER / Score: XXX`).
 
 ---
 
-##  Conexiones de Hardware
+## Pin Mapping (PYNQ-Z1)
 
-| Señal | FPGA TX | FPGA RX |
-|-------|---------|---------|
-| UART TX → RX | `GPIO_OUT[0]` | `GPIO_IN[0]` |
-| GND común | GND | GND |
-| Reloj | 50 MHz (MAX10_CLK1_50) | 50 MHz (MAX10_CLK1_50) |
-| Reset | KEY[0] (activo bajo) | KEY[0] (activo bajo) |
-| Dato de entrada | SW[7:0] | — |
-| Botón enviar | KEY[1] (activo bajo) | — |
-| LED ocupado | LEDR[0] | — |
-| LED OK | — | LEDR[0] (verde) |
-| LED Error | — | LEDR[1] (rojo) |
-| 7-seg diagnóstico | — | HEX0, HEX1 |
+| Signal | Pin(s) | Location |
+|--------|--------|----------|
+| `CLK_125` | `H16` | Onboard 125 MHz oscillator |
+| `BTN[0..3]` | `D19, D20, L20, L19` | Onboard buttons (colors) |
+| `LEDR[0..3]` | `R14, P14, N16, M14` | Onboard LEDs |
+| `RST_EXT` | `W14` | Pmod JB pin 1 |
+| `ENT_EXT` | `Y14` | Pmod JB pin 2 |
+| `LED_EXT[0..3]` | `T11, T10, V16, W16` | Pmod JB pins 3, 4, 7, 8 |
+| `LCD_RS`, `LCD_E` | `Y18, Y19` | Pmod JA pins 1, 2 |
+| `LCD_DB[0..3]` | `Y16, Y17, U18, U19` | Pmod JA pins 3, 4, 7, 8 (D4–D7) |
 
 ---
 
-##  Síntesis e Implementación
+## Synthesis (Vivado)
 
-### Requisitos
+1. Create an RTL project in Vivado targeting the **PYNQ-Z1** board (`xc7z020clg400-1`).
+2. Add all `.vhd` files from `src/` and `src/riscv/`.
+3. Set `simon_says_top` as the top-level module.
+4. Add `constraints/simon_zynq.xdc` as the constraints file.
+5. Run *Synthesis*, *Implementation*, and *Generate Bitstream*.
 
-- **Software**: Intel Quartus Prime (versión Lite o superior)
-- **Tarjeta**: DE10-Lite (FPGA Intel MAX 10 — 10M50DAF484C7G)
-- **Herramienta de programación**: USB-Blaster
+---
 
-### Pasos
+## Course
 
-1. Abrir Quartus Prime y crear un nuevo proyecto.
-2. Agregar todos los archivos `.v` al proyecto.
-3. Seleccionar el dispositivo `10M50DAF484C7G`.
-4. Asignar pines según la tabla de conexiones y el Pin Planner de la DE10-Lite.
-5. Compilar (`Processing → Start Compilation`).
-6. Programar cada FPGA con su archivo `.sof` correspondiente.
-
-
-
+Embedded Systems — Universidad de las Américas Puebla (UDLAP).
